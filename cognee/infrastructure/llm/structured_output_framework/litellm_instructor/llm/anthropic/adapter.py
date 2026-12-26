@@ -114,7 +114,15 @@ class AnthropicAdapter(GenericAPIAdapter):
 
             - BaseModel: An instance of BaseModel containing the structured response.
         """
-        merged_kwargs = {**self.llm_args, **kwargs}
+        merged_kwargs: dict[str, Any] = {**self.llm_args, **kwargs}
+        if system_prompt and system_prompt.strip() and "system" not in merged_kwargs:
+            merged_kwargs["system"] = [
+                {
+                    "type": "text",
+                    "text": system_prompt,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
         try:
             async with llm_rate_limiter_context_manager():
                 return await self.aclient(
@@ -123,8 +131,10 @@ class AnthropicAdapter(GenericAPIAdapter):
                     messages=[
                         {
                             "role": "user",
-                            "content": f"""Use the given format to extract information
-                    from the following input: {text_input}. {system_prompt}""",
+                            "content": (
+                                "Use the given format to extract information "
+                                f"from the following input: {text_input}"
+                            ),
                         }
                     ],
                     response_model=response_model,
