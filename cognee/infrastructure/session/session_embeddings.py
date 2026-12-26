@@ -3,7 +3,11 @@
 from collections.abc import Iterable
 from uuid import UUID
 
-from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
+from cognee.infrastructure.databases.vector.exceptions import (
+    CollectionNotFoundError,
+    DatasetReembedIncompleteError,
+    EmbeddingDimensionMismatchError,
+)
 from cognee.infrastructure.engine import DataPoint
 from cognee.shared.logging_utils import get_logger
 
@@ -91,6 +95,35 @@ def merge_hybrid_qa_entries(recent_entries: list, vector_entries: list) -> list:
     return sorted(merged, key=qa_entry_time)
 
 
+async def _ensure_dataset_embedding_model_matches() -> None:
+    """Validate that the bound dataset's vector store matches the configured embedding model."""
+    from cognee.context_global_variables import (
+        backend_access_control_enabled,
+        current_dataset_id,
+        vector_db_config,
+    )
+
+    dataset_id = current_dataset_id.get()
+    if (
+        not isinstance(dataset_id, UUID)
+        or vector_db_config.get() is None
+        or not backend_access_control_enabled()
+    ):
+        return
+
+    from cognee.infrastructure.databases.utils.ensure_embedding_model_matches import (
+        ensure_embedding_model_matches,
+    )
+    from cognee.infrastructure.databases.utils.get_or_create_dataset_database import (
+        _existing_dataset_database,
+    )
+
+    dataset_database = await _existing_dataset_database(dataset_id)
+    if dataset_database is None:
+        return
+    await ensure_embedding_model_matches(dataset_database)
+
+
 async def index_session_qa(
     *,
     user_id: str,
@@ -106,6 +139,7 @@ async def index_session_qa(
         return
 
     try:
+        await _ensure_dataset_embedding_model_matches()
         from cognee.tasks.storage.index_data_points import index_data_points
 
         point = SessionQAVector(
@@ -114,6 +148,13 @@ async def index_session_qa(
             belongs_to_set=[session_scope_tag(user_id, session_id)],
         )
         await index_data_points([point])
+    except (EmbeddingDimensionMismatchError, DatasetReembedIncompleteError) as error:
+        if strict:
+            raise
+        logger.warning(
+            "Skipping session QA vector indexing because dataset embedding model guard failed: %s",
+            error,
+        )
     except Exception as error:
         if strict:
             raise

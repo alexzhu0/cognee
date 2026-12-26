@@ -688,7 +688,6 @@ async def _add_to_session(
     session already carries a different set. It is validated first, by the same
     rule as the field, so an invalid value fails even when nothing is written.
     """
-    from cognee.context_global_variables import set_database_global_context_variables
     from cognee.infrastructure.session.get_session_manager import get_session_manager
     from cognee.infrastructure.session.session_node_set import (
         normalize_node_set,
@@ -726,9 +725,7 @@ async def _add_to_session(
         )
 
     database_context = (
-        set_database_global_context_variables(dataset_id, user.id)
-        if dataset_id is not None
-        else nullcontext()
+        _session_database_context(dataset_id, user.id) if dataset_id is not None else nullcontext()
     )
     async with database_context:
         # Built inside the context: the manager binds to the dataset it finds there.
@@ -930,6 +927,24 @@ async def _resolve_entry_dataset(
     return user, dataset, bound_dataset_id is not None
 
 
+def _session_database_context(dataset_id: UUID, user_id: UUID):
+    """Enter ``dataset_id``'s database context without blocking session cache writes on the embedding-model guard.
+
+    Session entries live in the session cache; trace and feedback entries write
+    no vectors, and ``index_session_qa`` checks the dataset embedding-model guard
+    before indexing Q&A vectors so mismatched vectors are skipped cleanly.
+    """
+    from cognee.context_global_variables import (
+        DatabaseContextManager,
+        set_database_global_context_variables,
+    )
+
+    context = set_database_global_context_variables(dataset_id, user_id)
+    if isinstance(context, DatabaseContextManager):
+        context._check_embedding_model = False
+    return context
+
+
 async def _bind_session_dataset(
     *, session_id: str, user_id: UUID, dataset_id: UUID, was_bound: bool
 ) -> None:
@@ -1061,15 +1076,17 @@ async def _dispatch_session_entry(
     user, dataset, was_bound = await _resolve_entry_dataset(
         session_id=session_id, dataset_name=dataset_name, dataset_id=dataset_id, user=user
     )
-    from cognee.context_global_variables import set_database_global_context_variables
 
     await _bind_session_dataset(
         session_id=session_id, user_id=user.id, dataset_id=dataset.id, was_bound=was_bound
     )
 
     # The entry's vectors go to the dataset's vector store, where the search
-    # turns of this session write and read them.
-    async with set_database_global_context_variables(dataset.id, user.id):
+    # turns of this session write and read them. Session cache writes stay
+    # admitted when the dataset's embedding model no longer matches; QA vector
+    # indexing runs the embedding-model guard itself and skips vector writes on
+    # mismatch.
+    async with _session_database_context(dataset.id, user.id):
         # Built inside the context: the manager binds to the dataset it finds there.
         sm = get_session_manager()
         if isinstance(entry, (QAEntry, TraceEntry)) and entry.node_set:

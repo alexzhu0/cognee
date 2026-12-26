@@ -15,17 +15,22 @@ import pytest
 import pytest_asyncio
 
 import cognee
-from cognee.memory import FeedbackEntry, QAEntry, SkillRunEntry
+from cognee.memory import FeedbackEntry, QAEntry, SkillRunEntry, TraceEntry
 from cognee.modules.users.exceptions import PermissionDeniedError
 
 
 async def _reset_engines():
+    from cognee.context_global_variables import graph_db_config, vector_db_config
     from cognee.infrastructure.databases.cache.config import get_cache_config
     from cognee.infrastructure.databases.graph.get_graph_engine import _create_graph_engine
     from cognee.infrastructure.databases.relational.create_relational_engine import (
         create_relational_engine,
     )
     from cognee.infrastructure.databases.vector.create_vector_engine import _create_vector_engine
+    from cognee.infrastructure.databases.vector.embeddings.config import get_embedding_config
+    from cognee.infrastructure.databases.vector.embeddings.get_embedding_engine import (
+        create_embedding_engine,
+    )
 
     cache_factory = importlib.import_module(
         "cognee.infrastructure.databases.cache.get_cache_engine"
@@ -35,9 +40,13 @@ async def _reset_engines():
         _create_vector_engine,
         create_relational_engine,
         get_cache_config,
+        get_embedding_config,
+        create_embedding_engine,
         cache_factory.create_cache_engine,
     ):
         cached.cache_clear()
+    graph_db_config.set(None)
+    vector_db_config.set(None)
 
 
 @pytest_asyncio.fixture
@@ -54,6 +63,7 @@ async def env(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("CACHING", "true")
     monkeypatch.setenv("CACHE_BACKEND", "sqlite")
+    monkeypatch.setenv("MOCK_EMBEDDING", "true")
     cognee.config.data_root_directory(str(tmp_path / "data"))
     cognee.config.system_root_directory(str(tmp_path / "system"))
     await _reset_engines()
@@ -412,3 +422,296 @@ async def test_remote_client_receives_dataset_id(monkeypatch):
     )
 
     assert client.remember_entry.await_args.kwargs["dataset_id"] == dataset_id
+
+
+async def _configure_mock_embedder(monkeypatch, *, model: str, dimensions: int) -> None:
+    monkeypatch.setenv("MOCK_EMBEDDING", "true")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "openai")
+    monkeypatch.setenv("EMBEDDING_MODEL", model)
+    monkeypatch.setenv("EMBEDDING_DIMENSIONS", str(dimensions))
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-embedding-key")
+    await _reset_engines()
+
+
+async def _stamp_dataset_embedding_info(dataset_id, owner, **extra_info) -> None:
+    from sqlalchemy import select
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.infrastructure.databases.utils.get_or_create_dataset_database import (
+        get_or_create_dataset_database,
+    )
+    from cognee.modules.users.models import DatasetDatabase
+
+    await get_or_create_dataset_database(dataset_id, owner)
+    async with get_relational_engine().get_async_session() as session:
+        row = await session.scalar(
+            select(DatasetDatabase).where(DatasetDatabase.dataset_id == dataset_id)
+        )
+        assert row is not None
+        row.vector_database_connection_info = {
+            **(row.vector_database_connection_info or {}),
+            **extra_info,
+        }
+        await session.commit()
+
+
+async def _session_vector_row_count(dataset_id, user_id) -> int:
+    from cognee.context_global_variables import DatabaseContextManager
+    from cognee.infrastructure.databases.vector import get_vector_engine_async
+    from cognee.infrastructure.session.session_embeddings import SESSION_QA_VECTOR_COLLECTION
+
+    async with DatabaseContextManager(dataset_id, user_id, check_embedding_model=False):
+        vector_engine = await get_vector_engine_async()
+        if not await vector_engine.has_collection(SESSION_QA_VECTOR_COLLECTION):
+            return 0
+        connection = await vector_engine.get_connection()
+        table = await connection.open_table(SESSION_QA_VECTOR_COLLECTION)
+        return await table.count_rows()
+
+
+@pytest.mark.asyncio
+async def test_mismatched_embedding_dimensions_stores_session_entries_without_vectors(
+    env, monkeypatch, caplog
+):
+    import logging
+
+    from cognee.context_global_variables import set_database_global_context_variables
+    from cognee.infrastructure.databases.utils.ensure_embedding_model_matches import (
+        DIMENSIONS_KEY,
+        MODEL_KEY,
+    )
+    from cognee.infrastructure.databases.vector.exceptions import EmbeddingDimensionMismatchError
+    from cognee.infrastructure.session.get_session_manager import get_session_manager
+
+    await _configure_mock_embedder(
+        monkeypatch, model="openai/text-embedding-3-small", dimensions=1536
+    )
+    await _stamp_dataset_embedding_info(
+        env.shared.id,
+        env.owner,
+        **{MODEL_KEY: "BAAI/bge-small-en-v1.5", DIMENSIONS_KEY: 384},
+    )
+
+    # Confirm the dataset is genuinely blocked by the embedding-model guard on normal vector paths.
+    with pytest.raises(EmbeddingDimensionMismatchError):
+        async with set_database_global_context_variables(env.shared.id, env.owner.id):
+            pass
+
+    index_module = importlib.import_module("cognee.tasks.storage.index_data_points")
+    index_spy = AsyncMock(wraps=index_module.index_data_points)
+    monkeypatch.setattr(index_module, "index_data_points", index_spy)
+
+    with caplog.at_level(logging.WARNING):
+        qa_result = await cognee.remember(
+            QAEntry(question="What changed?", answer="Switched embedder."),
+            dataset_id=env.shared.id,
+            session_id="mismatch-session",
+            user=env.owner,
+        )
+        trace_result = await cognee.remember(
+            TraceEntry(
+                origin_function="search_docs",
+                status="success",
+                generate_feedback_with_llm=False,
+            ),
+            dataset_id=env.shared.id,
+            session_id="mismatch-session",
+            user=env.owner,
+        )
+        feedback_result = await cognee.remember(
+            FeedbackEntry(
+                qa_id=qa_result.entry_id,
+                feedback_text="Saved despite dimension mismatch",
+                feedback_score=5,
+            ),
+            dataset_id=env.shared.id,
+            session_id="mismatch-session",
+            user=env.owner,
+        )
+
+    assert qa_result.status == "session_stored"
+    assert qa_result.entry_id
+    assert trace_result.status == "session_stored"
+    assert trace_result.entry_id
+    assert feedback_result.status == "session_stored"
+    assert feedback_result.entry_id == qa_result.entry_id
+
+    sm = get_session_manager()
+    entries = await sm.get_session(user_id=str(env.owner.id), session_id="mismatch-session")
+    assert len(entries) == 1
+    assert entries[0].question == "What changed?"
+    assert entries[0].answer == "Switched embedder."
+    assert entries[0].feedback_text == "Saved despite dimension mismatch"
+    assert entries[0].feedback_score == 5
+
+    traces = await sm.get_agent_trace_session(
+        user_id=str(env.owner.id), session_id="mismatch-session"
+    )
+    assert len(traces) == 1
+    assert traces[0].origin_function == "search_docs"
+
+    # Mismatched vectors must never be written into the dataset's vector store.
+    assert index_spy.await_count == 0
+    assert await _session_vector_row_count(env.shared.id, env.owner.id) == 0
+    assert "Skipping session QA vector indexing" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_incomplete_reembed_stores_session_entries_without_vectors(env, monkeypatch, caplog):
+    import logging
+
+    from cognee.context_global_variables import set_database_global_context_variables
+    from cognee.infrastructure.databases.utils.ensure_embedding_model_matches import (
+        DIMENSIONS_KEY,
+        MODEL_KEY,
+        REEMBED_KEY,
+    )
+    from cognee.infrastructure.databases.vector.exceptions import DatasetReembedIncompleteError
+
+    await _configure_mock_embedder(
+        monkeypatch, model="openai/text-embedding-3-small", dimensions=1536
+    )
+    await _stamp_dataset_embedding_info(
+        env.shared.id,
+        env.owner,
+        **{
+            MODEL_KEY: "openai/text-embedding-3-small",
+            DIMENSIONS_KEY: 1536,
+            REEMBED_KEY: {MODEL_KEY: "openai/text-embedding-3-large", DIMENSIONS_KEY: 3072},
+        },
+    )
+
+    with pytest.raises(DatasetReembedIncompleteError):
+        async with set_database_global_context_variables(env.shared.id, env.owner.id):
+            pass
+
+    index_module = importlib.import_module("cognee.tasks.storage.index_data_points")
+    index_spy = AsyncMock(wraps=index_module.index_data_points)
+    monkeypatch.setattr(index_module, "index_data_points", index_spy)
+
+    with caplog.at_level(logging.WARNING):
+        qa_result = await cognee.remember(
+            QAEntry(question="During reembed?", answer="Still cached."),
+            dataset_id=env.shared.id,
+            session_id="reembed-session",
+            user=env.owner,
+        )
+
+    assert qa_result.status == "session_stored"
+    assert await _cached_questions(env.owner, "reembed-session") == ["During reembed?"]
+    assert index_spy.await_count == 0
+    assert await _session_vector_row_count(env.shared.id, env.owner.id) == 0
+    assert "Skipping session QA vector indexing" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_remember_entry_http_endpoint_returns_200_on_dimension_mismatch(env, monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+
+    from cognee.api.client import exception_handler
+    from cognee.api.v1.remember.routers.get_remember_router import get_remember_router
+    from cognee.exceptions import CogneeApiError
+    from cognee.infrastructure.databases.utils.ensure_embedding_model_matches import (
+        DIMENSIONS_KEY,
+        MODEL_KEY,
+    )
+    from cognee.modules.users.methods import get_authenticated_user
+
+    await _configure_mock_embedder(
+        monkeypatch, model="openai/text-embedding-3-small", dimensions=1536
+    )
+    await _stamp_dataset_embedding_info(
+        env.shared.id,
+        env.owner,
+        **{MODEL_KEY: "BAAI/bge-small-en-v1.5", DIMENSIONS_KEY: 384},
+    )
+
+    app = FastAPI()
+    app.include_router(get_remember_router(), prefix="/api/v1/remember")
+    app.add_exception_handler(CogneeApiError, exception_handler)
+    app.dependency_overrides[get_authenticated_user] = lambda: env.owner
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        qa_resp = await client.post(
+            "/api/v1/remember/entry",
+            json={
+                "entry": {"type": "qa", "question": "http-q", "answer": "http-a"},
+                "dataset_id": str(env.shared.id),
+                "session_id": "http-mismatch-session",
+            },
+        )
+        assert qa_resp.status_code == 200
+        qa_body = qa_resp.json()
+        assert qa_body["status"] == "session_stored"
+        assert qa_body["entry_type"] == "qa"
+
+        trace_resp = await client.post(
+            "/api/v1/remember/entry",
+            json={
+                "entry": {
+                    "type": "trace",
+                    "origin_function": "tool_call",
+                    "status": "success",
+                    "generate_feedback_with_llm": False,
+                },
+                "dataset_id": str(env.shared.id),
+                "session_id": "http-mismatch-session",
+            },
+        )
+        assert trace_resp.status_code == 200
+        assert trace_resp.json()["status"] == "session_stored"
+
+        feedback_resp = await client.post(
+            "/api/v1/remember/entry",
+            json={
+                "entry": {
+                    "type": "feedback",
+                    "qa_id": qa_body["entry_id"],
+                    "feedback_score": 4,
+                    "feedback_text": "ok",
+                },
+                "dataset_id": str(env.shared.id),
+                "session_id": "http-mismatch-session",
+            },
+        )
+        assert feedback_resp.status_code == 200
+        assert feedback_resp.json()["status"] == "session_stored"
+
+    assert await _cached_questions(env.owner, "http-mismatch-session") == ["http-q"]
+    assert await _session_vector_row_count(env.shared.id, env.owner.id) == 0
+
+
+@pytest.mark.asyncio
+async def test_matching_embedding_dimensions_indexes_qa_entry_vectors(env, monkeypatch):
+    from cognee.infrastructure.databases.utils.ensure_embedding_model_matches import (
+        DIMENSIONS_KEY,
+        MODEL_KEY,
+    )
+
+    await _configure_mock_embedder(
+        monkeypatch, model="openai/text-embedding-3-small", dimensions=1536
+    )
+    await _stamp_dataset_embedding_info(
+        env.shared.id,
+        env.owner,
+        **{MODEL_KEY: "openai/text-embedding-3-small", DIMENSIONS_KEY: 1536},
+    )
+
+    index_module = importlib.import_module("cognee.tasks.storage.index_data_points")
+    index_spy = AsyncMock(wraps=index_module.index_data_points)
+    monkeypatch.setattr(index_module, "index_data_points", index_spy)
+
+    result = await cognee.remember(
+        QAEntry(question="Indexed question?", answer="Indexed answer."),
+        dataset_id=env.shared.id,
+        session_id="matching-session",
+        user=env.owner,
+    )
+
+    assert result.status == "session_stored"
+    assert await _cached_questions(env.owner, "matching-session") == ["Indexed question?"]
+    assert index_spy.await_count == 1
+    assert await _session_vector_row_count(env.shared.id, env.owner.id) == 1
