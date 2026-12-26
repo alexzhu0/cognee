@@ -10,6 +10,8 @@ from itertools import pairwise
 import pytest
 
 from cognee.shared import utils
+from cognee.shared.telemetry_schema import CLOUD_REJECTIONS, apply_cloud_contract
+from cognee_db_workers.harness import RemoteWorkerError, SubprocessTransportError
 
 SECRET_MESSAGE = "quota exceeded for dataset 'customer-secrets-2026'"
 
@@ -145,3 +147,84 @@ def test_the_innermost_status_wins():
             raise mapped from error
 
     assert utils.telemetry_exception_properties(_caught(raise_mapped))["status_code"] == 429
+
+
+def test_remote_worker_error_surfaces_remote_class_as_cause():
+    """Unpicklable worker errors carry ``remote_type`` and report its class name as ``exception_cause``."""
+    error = RemoteWorkerError(SECRET_MESSAGE, remote_type="_lbug.RuntimeError")
+
+    properties = utils.telemetry_exception_properties(error)
+
+    assert properties == {
+        "exception_type": "RemoteWorkerError",
+        "exception_chain": ["RemoteWorkerError", "RuntimeError"],
+        "exception_cause": "RuntimeError",
+    }
+    assert SECRET_MESSAGE not in repr(properties)
+
+    CLOUD_REJECTIONS.clear()
+    assert apply_cloud_contract("Pipeline Run Errored", properties) == properties
+    assert CLOUD_REJECTIONS == {}
+
+
+def test_wrapped_remote_worker_error_extends_cause_chain():
+    """A cognee wrapper raised from ``RemoteWorkerError`` reports the worker class as innermost cause."""
+
+    def raise_wrapped_worker_error():
+        try:
+            raise RemoteWorkerError(SECRET_MESSAGE, remote_type="my_pkg.AdapterError")
+        except RemoteWorkerError as worker_err:
+            raise WrapperError("wrapped") from worker_err
+
+    properties = utils.telemetry_exception_properties(_caught(raise_wrapped_worker_error))
+
+    assert properties == {
+        "exception_type": "WrapperError",
+        "exception_chain": ["WrapperError", "RemoteWorkerError", "AdapterError"],
+        "exception_cause": "AdapterError",
+    }
+    assert SECRET_MESSAGE not in repr(properties)
+
+
+def test_subprocess_transport_error_surfaces_init_and_respawn_remote_type():
+    """Startup and respawn ``SubprocessTransportError`` instances report ``remote_type`` as cause."""
+    init_err = SubprocessTransportError(SECRET_MESSAGE, remote_type="ladybug.DatabaseError")
+    assert utils.telemetry_exception_properties(init_err) == {
+        "exception_type": "SubprocessTransportError",
+        "exception_chain": ["SubprocessTransportError", "DatabaseError"],
+        "exception_cause": "DatabaseError",
+    }
+
+    def raise_respawn_failure():
+        try:
+            raise SubprocessTransportError("Subprocess exited unexpectedly (exit code -9)")
+        except SubprocessTransportError:
+            raise SubprocessTransportError(SECRET_MESSAGE, remote_type="ladybug.DatabaseError")
+
+    respawn_props = utils.telemetry_exception_properties(_caught(raise_respawn_failure))
+    assert respawn_props == {
+        "exception_type": "SubprocessTransportError",
+        "exception_chain": [
+            "SubprocessTransportError",
+            "SubprocessTransportError",
+            "DatabaseError",
+        ],
+        "exception_cause": "DatabaseError",
+    }
+    assert SECRET_MESSAGE not in repr(respawn_props)
+
+    bare_transport = SubprocessTransportError(SECRET_MESSAGE)
+    assert utils.telemetry_exception_properties(bare_transport) == {
+        "exception_type": "SubprocessTransportError"
+    }
+
+
+@pytest.mark.parametrize("bad_remote_type", ["", SECRET_MESSAGE, "bad class name!", 123])
+def test_non_identifier_remote_type_is_ignored(bad_remote_type):
+    """Malformed ``remote_type`` values never leak free text into telemetry properties."""
+    error = RemoteWorkerError(SECRET_MESSAGE, remote_type=bad_remote_type)
+
+    properties = utils.telemetry_exception_properties(error)
+
+    assert properties == {"exception_type": "RemoteWorkerError"}
+    assert SECRET_MESSAGE not in repr(properties)

@@ -248,6 +248,20 @@ def _telemetry_status_code(chain: list[BaseException]) -> int | None:
     return None
 
 
+_TELEMETRY_CLASS_NAME = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
+
+
+def _telemetry_remote_class(error: BaseException) -> str | None:
+    """The worker-side exception class name carried on ``error.remote_type``, if valid."""
+    with telemetry_guard():
+        remote_type = getattr(error, "remote_type", None)
+        if isinstance(remote_type, str) and remote_type:
+            class_name = remote_type.rsplit(".", 1)[-1]
+            if _TELEMETRY_CLASS_NAME.fullmatch(class_name):
+                return class_name
+    return None
+
+
 def telemetry_exception_properties(error: BaseException) -> dict:
     """What an error event says about its error: class names and a status, never a message.
 
@@ -256,14 +270,25 @@ def telemetry_exception_properties(error: BaseException) -> dict:
     from error`` — so that class alone says a quota was exceeded, not whether
     the provider answered 429, 401 or timed out. ``exception_chain`` lists the
     classes of the ``__cause__``/``__context__`` chain outermost first (at most
-    ``TELEMETRY_EXCEPTION_CHAIN_DEPTH``); ``exception_cause`` is its innermost
-    class, present only when it differs from ``exception_type``; ``status_code``
-    is the innermost integer HTTP status any error in the chain carries (litellm's
-    provider errors and every ``CogneeApiError`` do). Both keys exist only when
-    there is a chain or a status: a bare ``ValueError`` reports its type alone.
+    ``TELEMETRY_EXCEPTION_CHAIN_DEPTH``), extended with the worker-side class
+    name when a subprocess boundary error carries ``remote_type``;
+    ``exception_cause`` is its innermost class, present only when it differs
+    from ``exception_type``; ``status_code`` is the innermost integer HTTP
+    status any error in the chain carries (litellm's provider errors and every
+    ``CogneeApiError`` do). Both keys exist only when there is a chain or a
+    status: a bare ``ValueError`` reports its type alone.
     """
     chain = _telemetry_exception_chain(_telemetry_root_error(error))
     names = [type(link).__name__ for link in chain]
+    if len(names) < TELEMETRY_EXCEPTION_CHAIN_DEPTH:
+        remote_class = _telemetry_remote_class(chain[-1])
+        if remote_class is None and names[-1] == names[0]:
+            for link in reversed(chain[:-1]):
+                remote_class = _telemetry_remote_class(link)
+                if remote_class is not None:
+                    break
+        if remote_class is not None:
+            names.append(remote_class)
     properties: dict = {"exception_type": names[0]}
     if len(names) > 1:
         properties["exception_chain"] = names

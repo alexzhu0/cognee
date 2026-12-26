@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import multiprocessing as mp
+import pickle
 import sys
 import time
 
@@ -21,6 +22,7 @@ import pytest
 
 from cognee_db_workers.harness import (
     HandleResult,
+    RemoteWorkerError,
     ReplayStep,
     Request,
     Response,
@@ -58,6 +60,8 @@ OP_RAISE_PICKLABLE = 5
 OP_OPEN_HANDLE = 6
 OP_READ_HANDLE = 7
 OP_CLOSE_HANDLE = 8
+OP_RAISE_UNPICKLABLE = 9
+OP_RAISE_UNPICKLABLE_ASYNC = 10
 
 
 def _echo(registry, req):
@@ -98,6 +102,23 @@ def _layer_b():
     raise ValueError("worker-side boom")
 
 
+class _UnpicklableError(Exception):
+    """Exception carrying a lambda attribute so ``pickle.dumps`` fails."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.payload = lambda: None
+
+
+def _raise_unpicklable(registry, req):
+    raise _UnpicklableError("worker-side unpicklable")
+
+
+async def _raise_unpicklable_async(registry, req):
+    await asyncio.sleep(0)
+    raise _UnpicklableError("worker-side async unpicklable")
+
+
 def _open_handle(registry, req):
     hid = registry.register(req.args[0])
     return HandleResult(value=req.args[0], handle_id=hid)
@@ -120,6 +141,8 @@ DISPATCH = {
     OP_OPEN_HANDLE: _open_handle,
     OP_READ_HANDLE: _read_handle,
     OP_CLOSE_HANDLE: _close_handle,
+    OP_RAISE_UNPICKLABLE: _raise_unpicklable,
+    OP_RAISE_UNPICKLABLE_ASYNC: _raise_unpicklable_async,
 }
 
 
@@ -131,8 +154,16 @@ def _init_that_raises(registry):
     raise RuntimeError("boom during init")
 
 
+def _init_that_raises_unpicklable(registry):
+    raise _UnpicklableError("init-side unpicklable")
+
+
 def _failing_init_worker(req_q, resp_q):
     run_worker_loop(DISPATCH, req_q, resp_q, init=_init_that_raises)
+
+
+def _unpicklable_init_worker(req_q, resp_q):
+    run_worker_loop(DISPATCH, req_q, resp_q, init=_init_that_raises_unpicklable)
 
 
 def _never_ready_worker(req_q, resp_q):
@@ -323,8 +354,9 @@ def test_init_failure_propagates():
     with spawn_without_main():
         proc.start()
     session = SubprocessSession(proc, req_q, resp_q, init_timeout=5.0)
-    with pytest.raises(RuntimeError, match="init failed"):
+    with pytest.raises(SubprocessTransportError, match="init failed") as excinfo:
         session.wait_for_ready()
+    assert excinfo.value.remote_type == "RuntimeError"
     assert session._closed_event.is_set()
 
 
@@ -501,6 +533,150 @@ def test_per_call_timeout_override():
             session.call(Request(op=OP_SLEEP, args=()), timeout=0.5)
     finally:
         session.shutdown()
+
+
+def test_unpicklable_worker_exception_keeps_remote_type():
+    """Sync ``call()`` surfaces unpicklable worker exceptions as ``RemoteWorkerError``."""
+    expected_type = f"{_UnpicklableError.__module__}.{_UnpicklableError.__qualname__}"
+    session = _start_session()
+    try:
+        with pytest.raises(RemoteWorkerError) as excinfo:
+            session.call(Request(op=OP_RAISE_UNPICKLABLE))
+        assert isinstance(excinfo.value, RuntimeError)
+        assert excinfo.value.remote_type == expected_type
+        assert "worker-side unpicklable" in str(excinfo.value)
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unpicklable_worker_exception_keeps_remote_type_async():
+    """Async ``call_async()`` surfaces unpicklable worker exceptions as ``RemoteWorkerError``."""
+    expected_type = f"{_UnpicklableError.__module__}.{_UnpicklableError.__qualname__}"
+    session = _start_session()
+    try:
+        with pytest.raises(RemoteWorkerError) as excinfo:
+            await session.call_async(Request(op=OP_RAISE_UNPICKLABLE_ASYNC))
+        assert isinstance(excinfo.value, RuntimeError)
+        assert excinfo.value.remote_type == expected_type
+        assert "worker-side async unpicklable" in str(excinfo.value)
+    finally:
+        await asyncio.to_thread(session.shutdown)
+
+
+def test_unpicklable_worker_init_exception_keeps_remote_type():
+    """Initial ``wait_for_ready()`` preserves ``remote_type`` when worker ``init`` raises."""
+    expected_type = f"{_UnpicklableError.__module__}.{_UnpicklableError.__qualname__}"
+    ctx = mp.get_context("spawn")
+    req_q = ctx.Queue()
+    resp_q = ctx.Queue()
+    proc = ctx.Process(target=_unpicklable_init_worker, args=(req_q, resp_q), daemon=True)
+    with spawn_without_main():
+        proc.start()
+    session = SubprocessSession(proc, req_q, resp_q, init_timeout=5.0)
+    try:
+        with pytest.raises(SubprocessTransportError) as excinfo:
+            session.wait_for_ready()
+        assert excinfo.value.remote_type == expected_type
+        assert "init-side unpicklable" in str(excinfo.value)
+    finally:
+        session.shutdown()
+
+
+def test_unpicklable_respawn_init_exception_keeps_remote_type():
+    """``_respawn()`` preserves ``remote_type`` when the replacement worker's ``init`` raises."""
+    expected_type = f"{_UnpicklableError.__module__}.{_UnpicklableError.__qualname__}"
+    ctx = mp.get_context("spawn")
+
+    def spawn(target):
+        req_q = ctx.Queue()
+        resp_q = ctx.Queue()
+        proc = ctx.Process(target=target, args=(req_q, resp_q), daemon=True)
+        with spawn_without_main():
+            proc.start()
+        return proc, req_q, resp_q
+
+    proc, req_q, resp_q = spawn(_worker_main)
+    respawns = {"count": 0}
+
+    def respawn():
+        respawns["count"] += 1
+        return spawn(_unpicklable_init_worker)
+
+    session = SubprocessSession(
+        proc, req_q, resp_q, respawn_factory=respawn, max_retries=1, init_timeout=5.0
+    )
+    try:
+        session.wait_for_ready()
+        session._proc.kill()
+        _wait_for_worker_exit(session)
+
+        with pytest.raises(SubprocessTransportError) as excinfo:
+            session.call(Request(op=OP_ECHO, args=("hi",)))
+
+        assert respawns["count"] == 1
+        assert excinfo.value.remote_type == expected_type
+        assert "init-side unpicklable" in str(excinfo.value)
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unpicklable_respawn_init_exception_keeps_remote_type_async():
+    """Async ``call_async()`` preserves ``remote_type`` when respawn ``init`` raises."""
+    expected_type = f"{_UnpicklableError.__module__}.{_UnpicklableError.__qualname__}"
+    ctx = mp.get_context("spawn")
+
+    def spawn(target):
+        req_q = ctx.Queue()
+        resp_q = ctx.Queue()
+        proc = ctx.Process(target=target, args=(req_q, resp_q), daemon=True)
+        with spawn_without_main():
+            proc.start()
+        return proc, req_q, resp_q
+
+    proc, req_q, resp_q = spawn(_worker_main)
+
+    session = SubprocessSession(
+        proc,
+        req_q,
+        resp_q,
+        respawn_factory=lambda: spawn(_unpicklable_init_worker),
+        max_retries=1,
+        init_timeout=5.0,
+    )
+    try:
+        session.wait_for_ready()
+        session._proc.kill()
+        _wait_for_worker_exit(session)
+
+        with pytest.raises(SubprocessTransportError) as excinfo:
+            await session.call_async(Request(op=OP_ECHO, args=("hi",)))
+
+        assert excinfo.value.remote_type == expected_type
+        assert "init-side unpicklable" in str(excinfo.value)
+    finally:
+        await asyncio.to_thread(session.shutdown)
+
+
+@pytest.mark.parametrize(
+    ("exc_cls", "remote_type"),
+    [
+        (RemoteWorkerError, "_lbug.RuntimeError"),
+        (RemoteWorkerError, None),
+        (SubprocessTransportError, "ladybug.DatabaseError"),
+        (SubprocessTransportError, None),
+    ],
+)
+def test_worker_errors_pickle_round_trip(exc_cls, remote_type):
+    """``RemoteWorkerError`` and ``SubprocessTransportError`` preserve message and ``remote_type`` across pickle."""
+    err = exc_cls("traceback body", remote_type=remote_type)
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+        restored = pickle.loads(pickle.dumps(err, protocol=protocol))
+        assert type(restored) is exc_cls
+        assert isinstance(restored, RuntimeError)
+        assert str(restored) == "traceback body"
+        assert restored.remote_type == remote_type
 
 
 def test_unpicklable_return_surfaces_error():
